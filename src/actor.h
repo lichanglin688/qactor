@@ -42,6 +42,24 @@ template <class T> struct is_qfuture<QFuture<T>> : std::true_type {};
 template <class T>
 inline constexpr bool is_qfuture_v = is_qfuture<T>::value;
 
+/// 消息的返回类型。decay 过：结果要跨线程传回，
+/// 方法按引用返回时拷一份，否则 future 里存的就是 actor 线程里的别名
+template <auto Method, class Obj, class... Args>
+using method_result_t = std::decay_t<
+    std::invoke_result_t<decltype(Method), Obj *, std::decay_t<Args>...>>;
+
+/// 编译期检查：Method 得是能拿 Obj* 和这些参数调用的成员函数指针
+template <auto Method, class Obj, class... Args>
+constexpr void check_message()
+{
+    static_assert(std::is_member_function_pointer_v<decltype(Method)>,
+                  "Method 得是成员函数指针: ask<&T::foo> / tell<&T::foo>");
+    static_assert(std::is_invocable_v<decltype(Method), Obj *,
+                                      std::decay_t<Args>...>,
+                  "这个成员函数不能用 T* 和给定的参数调用"
+                  "（类不匹配？参数类型不对？参数个数不对？）");
+}
+
 } // namespace detail
 
 template <class T>
@@ -54,6 +72,7 @@ public:
 
     bool isNull() const { return m_object.isNull(); }
     T *get() const { return m_object.data(); }
+    void set(T *object) { m_object = object; }
 
     QThread *thread() { return m_object ? m_object->thread() : nullptr; }
 
@@ -69,14 +88,9 @@ public:
     template <auto Method, class... Args>
     auto ask(Args &&...args) const
     {
-        static_assert(std::is_member_function_pointer_v<decltype(Method)>,
-                      "Method 得是成员函数指针: ask<&T::foo>");
-        static_assert(std::is_invocable_v<decltype(Method), T *,
-                                          std::decay_t<Args>...>,
-                      "这个成员函数不能用 T* 和给定的参数调用"
-                      "（类不匹配？参数类型不对？参数个数不对？）");
-        using R = std::invoke_result_t<decltype(Method), T *,
-                                       std::decay_t<Args>...>;
+        detail::check_message<Method, T, Args...>();
+
+        using R = detail::method_result_t<Method, T, Args...>;
 
         T *obj = m_object.data();
         auto message = [obj, msg = std::tuple<std::decay_t<Args>...>(
@@ -104,12 +118,7 @@ public:
     template <auto Method, class... Args>
     void tell(Args &&...args) const
     {
-        static_assert(std::is_member_function_pointer_v<decltype(Method)>,
-                      "Method 得是成员函数指针: tell<&T::foo>");
-        static_assert(std::is_invocable_v<decltype(Method), T *,
-                                          std::decay_t<Args>...>,
-                      "这个成员函数不能用 T* 和给定的参数调用"
-                      "（类不匹配？参数类型不对？参数个数不对？）");
+        detail::check_message<Method, T, Args...>();
 
         T *obj = m_object.data();
         async::tell(
@@ -143,6 +152,16 @@ ActorRef<T> spawn(QThread *thread, Args &&...args)
     object->moveToThread(thread);
 
     return ActorRef<T>(object);
+}
+
+template <class T>
+void shutdown(ActorRef<T>& ref)
+{
+    T *obj = ref.get();
+    if (obj){
+        obj->deleteLater();
+        ref.set(nullptr);
+    }
 }
 
 ///
